@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <title>Warteschlange – Füllstand (grob)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, sans-serif; background:#0b0b0b; color:#eaeaea; display:grid; place-items:center; min-height:100vh; }
+    .card { width:min(920px, 92vw); padding:16px 20px; border:1px solid #2a2a2a; border-radius:14px; background:#121212; box-shadow: 0 8px 28px rgba(0,0,0,.35); }
+    h1 { margin: 0 0 6px; font-size: clamp(18px, 3.5vw, 22px); font-weight: 650; letter-spacing:.2px; }
+    .meta { opacity:.8; font-size: 13px; margin-bottom: 10px; }
+    .row { display:flex; gap:18px; align-items:flex-start; flex-wrap:wrap; }
+    canvas { image-rendering: pixelated; border:1px solid #333; border-radius:10px; width: 384px; height: 288px; background:#000; }
+    .stat { flex:1; min-width: 260px; }
+    .stat h2 { margin:.2rem 0 .7rem; font-size: 18px; }
+    .kpi { font-size: clamp(34px, 6vw, 42px); font-weight: 700; line-height:1.1; }
+    .kpi small { font-size:.45em; opacity:.8; font-weight:500; }
+    .grid { display:grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap:10px; margin-top:10px; }
+    .pill { padding:10px 12px; border:1px solid #2a2a2a; border-radius:10px; background:#181818; }
+    .level { font-weight:700; }
+    .ok { color:#7CFC00; } .warn { color:#FFD700; } .mid { color:#FFA500; } .high { color:#FF6347; } .max { color:#ff365e; }
+    code { background:#1a1a1a; padding:2px 6px; border-radius:6px; border:1px solid #2a2a2a; }
+    footer { margin-top:12px; opacity:.7; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Füllstand der Warteschlange (grob)</h1>
+    <div class="meta">Quelle: MLX90640 (24×32) – adaptive Schwelle aus Umgebungs-Temperatur</div>
+
+    <div class="row">
+      <!-- Links: binäre Maske (warm/kalt) -->
+      <div>
+        <canvas id="mask" width="32" height="24" title="Warm/kalt-Maske"></canvas>
+        <div class="meta" style="text-align:center;margin-top:6px;">Visualisierung: hell = „warm“ (Personen)</div>
+      </div>
+
+      <!-- Rechts: Kennzahlen -->
+      <div class="stat">
+        <h2>Schätzung</h2>
+        <div class="kpi" id="level">—</div>
+
+        <div class="grid">
+          <div class="pill"><div>Warme Pixel</div><strong id="warmPct">—</strong></div>
+          <div class="pill"><div>Größte Fläche</div><strong id="largestBlob">—</strong></div>
+          <div class="pill"><div>Ambient / Schwelle</div><strong id="thresh">—</strong></div>
+          <div class="pill"><div>min / max</div><strong id="range">—</strong></div>
+        </div>
+
+        <div class="meta" style="margin-top:10px">
+          API: <code id="apiLabel"></code> | Aktualisierung: <code id="intervalLabel"></code>
+        </div>
+      </div>
+    </div>
+
+    <footer id="status">Bereit…</footer>
+  </div>
+
+  <script>
+    // === Konfiguration ===  192.168.178.152
+    // const API_URL = "http://10.251.172.193:5000/frame";   // <-- IP/Host deines Pi eintragen
+    const API_URL = "http://192.168.178.152:5000/frame"; 
+    const POLL_MS = 800;                           // Update-Intervall
+    const DELTA_C = 2.5;                           // °C über Ambient für "warm"
+    const MIN_BLOB_SIZE = 6;                       // zusammenhängende warm-Pixel, um Blob zu zählen (Noise-Filter)
+    // Schwellen für „Füllstand“ (Anteil warmer Pixel in %):
+    const LEVELS = [
+      { upTo: 2,  label: "🟢 Leer",          cls: "ok"   },
+      { upTo: 8,  label: "🟡 Wenig",         cls: "warn" },
+      { upTo: 18, label: "🟠 Mittel",        cls: "mid"  },
+      { upTo: 30, label: "🔴 Gut gefüllt",   cls: "high" },
+      { upTo: 101,label: "🟥 Sehr voll",     cls: "max"  },
+    ];
+
+    // === DOM refs ===
+    const canvas = document.getElementById("mask");
+    const ctx = canvas.getContext("2d");
+    const levelEl = document.getElementById("level");
+    const warmPctEl = document.getElementById("warmPct");
+    const largestBlobEl = document.getElementById("largestBlob");
+    const threshEl = document.getElementById("thresh");
+    const rangeEl = document.getElementById("range");
+    const statusEl = document.getElementById("status");
+    document.getElementById("apiLabel").textContent = API_URL;
+    document.getElementById("intervalLabel").textContent = `${POLL_MS} ms`;
+
+    // Hilfsfunktionen
+    function quantile(arr, q) {
+      const a = [...arr].sort((x,y)=>x-y);
+      const pos = (a.length - 1) * q;
+      const base = Math.floor(pos);
+      const rest = pos - base;
+      if (a[base+1] !== undefined) return a[base] + rest * (a[base+1] - a[base]);
+      return a[base];
+    }
+
+    function classify(pct) {
+      for (const L of LEVELS) if (pct <= L.upTo) return L;
+      return LEVELS[LEVELS.length-1];
+    }
+
+    // 4-Nachbarschaft BFS für größte zusammenhängende warme Fläche
+    function largestBlob(mask, rows, cols) {
+      const seen = new Uint8Array(rows * cols);
+      let best = 0;
+      const q = [];
+      const idx = (r,c)=> r*cols + c;
+
+      for (let r=0; r<rows; r++) {
+        for (let c=0; c<cols; c++) {
+          const k = idx(r,c);
+          if (!mask[k] || seen[k]) continue;
+          // BFS
+          let size = 0;
+          seen[k]=1; q.push(k);
+          while (q.length) {
+            const v = q.shift();
+            size++;
+            const vr = Math.floor(v/cols), vc = v%cols;
+            // Nachbarn
+            const N = [[vr-1,vc],[vr+1,vc],[vr,vc-1],[vr,vc+1]];
+            for (const [nr,nc] of N) {
+              if (nr<0||nr>=rows||nc<0||nc>=cols) continue;
+              const nk = idx(nr,nc);
+              if (mask[nk] && !seen[nk]) { seen[nk]=1; q.push(nk); }
+            }
+          }
+          if (size > best) best = size;
+        }
+      }
+      return best;
+    }
+
+    async function tick() {
+      try {
+        const res = await fetch(API_URL, { cache: "no-store" });
+        const json = await res.json();
+        if (!json.ok) throw new Error(json.error || "API not ok");
+
+        const rows = json.rows || 24;
+        const cols = json.cols || 32;
+        const data2d = json.data;
+        const flat = data2d.flat();
+
+        const tMin = Math.min(...flat);
+        const tMax = Math.max(...flat);
+
+        // Ambient als unteres Quartil (Q25): robust gg. Menschen im Bild
+        const ambient = quantile(flat, 0.25);
+        const threshold = ambient + DELTA_C;
+
+        // Maske erstellen (warm=1/kalt=0)
+        const mask = new Uint8Array(rows*cols);
+        let warmCount = 0;
+        for (let r=0; r<rows; r++) {
+          for (let c=0; c<cols; c++) {
+            const v = data2d[r][c];
+            const k = r*cols + c;
+            const isWarm = v >= threshold ? 1 : 0;
+            mask[k] = isWarm;
+            warmCount += isWarm;
+          }
+        }
+
+        // Größte zusammenhängende warme Fläche
+        const best = largestBlob(mask, rows, cols);
+
+        // Sehr grobe Füllstands-Schätzung: Anteil warmer Pixel (in %) + Blob-Heuristik
+        let warmPct = (warmCount / (rows*cols)) * 100;
+        warmPct = Math.round(warmPct * 10) / 10;
+
+        // Heuristik: wenn größte Fläche klein ist, dämpfen (verhindert Fehlalarme)
+        const personsLikely = best >= MIN_BLOB_SIZE;
+        const level = classify(personsLikely ? warmPct : Math.min(warmPct, 2)); // „leer“, wenn nur Streurauschen
+
+        // UI updaten
+        levelEl.textContent = `${level.label}`;
+        levelEl.className = `kpi level ${level.cls}`;
+        warmPctEl.textContent = `${warmPct}%`;
+        largestBlobEl.textContent = `${best} px`;
+        threshEl.textContent = `${ambient.toFixed(1)}°C / ${threshold.toFixed(1)}°C (+${DELTA_C}°C)`;
+        rangeEl.textContent = `${tMin.toFixed(1)}°C / ${tMax.toFixed(1)}°C`;
+        statusEl.textContent = `OK – ${new Date().toLocaleTimeString()}`;
+
+        // Visualisierung der Maske in Canvas
+        const img = ctx.createImageData(cols, rows);
+        let i = 0;
+        for (let r=0; r<rows; r++) {
+          for (let c=0; c<cols; c++) {
+            const k = r*cols + c;
+            const on = mask[k] === 1;
+            // warm = hell, kalt = dunkel
+            const val = on ? 255 : 24;
+            img.data[i++] = val;   // R
+            img.data[i++] = val;   // G
+            img.data[i++] = val;   // B
+            img.data[i++] = 255;   // A
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+
+      } catch (err) {
+        statusEl.textContent = `Fehler: ${err.message || err}`;
+        console.error(err);
+      }
+    }
+
+    setInterval(tick, POLL_MS);
+    tick();
+  </script>
+</body>
+</html>
